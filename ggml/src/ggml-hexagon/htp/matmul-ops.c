@@ -924,6 +924,101 @@ static int hmx_mm_op_matmul(struct htp_ops_context * octx, const struct htp_mm_k
     return HTP_STATUS_OK;
 }
 
+// A short dot product for each output channel is cheaper than staging and
+// padding every row of the activation for the general flat matmul kernel.
+static inline __attribute__((always_inline)) void hvx_mv_short_f32_rows(
+        const float * restrict weights, const float * restrict act, float * restrict dst,
+        uint32_t start, uint32_t end, uint32_t k) {
+    for (uint32_t row = start; row < end; ++row) {
+        float dot = weights[0] * act[row * k];
+        #pragma unroll
+        for (uint32_t col = 1; col < k; ++col) {
+            dot += weights[col] * act[row * k + col];
+        }
+        dst[row] = dot;
+    }
+}
+
+struct hvx_mv_short_f32_task {
+    const float * weights;
+    const float * input;
+    float * output;
+    uint32_t k;
+    uint32_t rows;
+};
+
+static void hvx_mv_short_f32_worker(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
+    (void) th;
+    const struct hvx_mv_short_f32_task * task = data;
+    const uint32_t block = 128 / sizeof(float);
+    const uint32_t blocks = task->rows / block;
+    const uint32_t start = (blocks * ith / nth) * block;
+    const uint32_t end = (blocks * (ith + 1) / nth) * block;
+    const float * w = task->weights;
+    const float * a = task->input;
+    float * dst = task->output;
+
+    switch (task->k) {
+        case 2: hvx_mv_short_f32_rows(w, a, dst, start, end, 2); break;
+        case 3: hvx_mv_short_f32_rows(w, a, dst, start, end, 3); break;
+        case 4: hvx_mv_short_f32_rows(w, a, dst, start, end, 4); break;
+        case 5: hvx_mv_short_f32_rows(w, a, dst, start, end, 5); break;
+    }
+}
+
+static bool hvx_mv_can_use_short_f32(const struct htp_ops_context * octx) {
+    const struct htp_tensor * w = octx->src[0];
+    const struct htp_tensor * a = octx->src[1];
+    const struct htp_tensor * dst = octx->dst;
+    return octx->op == HTP_OP_MUL_MAT && octx->ctx->mdev.count <= 1 &&
+        w->type == HTP_TYPE_F32 && a->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_F32 &&
+        !(w->flags & HTP_TENSOR_TILED) && !(a->flags & HTP_TENSOR_TILED) &&
+        !htp_tensor_is_extended(w) && !htp_tensor_is_extended(a) && !htp_tensor_is_extended(dst) &&
+        w->ne[0] >= 2 && w->ne[0] <= 5 && w->ne[1] == 1 && a->ne[0] == w->ne[0] &&
+        a->ne[1] >= 256 && a->ne[1] <= 8192 && a->ne[1] % (128 / sizeof(float)) == 0 &&
+        w->ne[2] == 1 && w->ne[3] == 1 && a->ne[2] == 1 && a->ne[3] == 1 &&
+        dst->ne[0] == 1 && dst->ne[1] == a->ne[1] && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        dst->data % 128 == 0 &&
+        htp_tensor_is_contiguous(w, sizeof(float)) && htp_tensor_is_contiguous(a, sizeof(float)) &&
+        htp_tensor_is_contiguous(dst, sizeof(float));
+}
+
+static bool hvx_mv_short_f32(struct htp_ops_context * octx) {
+    const struct htp_tensor * w = octx->src[0];
+    const struct htp_tensor * a = octx->src[1];
+    const uint32_t weight_bytes = w->ne[0] * sizeof(float);
+    const uint32_t output_bytes = a->ne[1] * sizeof(float);
+    const size_t input_bytes = (size_t) output_bytes * w->ne[0];
+    if (input_bytes + output_bytes + 128 > octx->ctx->vtcm_size) {
+        return false;
+    }
+
+    // Use the same DMA synchronization as flat matmul for intermediates.
+    uint8_t * base = octx->ctx->vtcm_base;
+    struct hvx_mv_short_f32_task task = {
+        .weights = (const float *) base,
+        .input   = (const float *) (base + 128),
+        .output  = (float *) (base + 128 + input_bytes),
+        .k       = w->ne[0],
+        .rows    = a->ne[1],
+    };
+    dma_queue * q = octx->ctx->main_th.dma_q;
+    if (!dma_queue_push(q, dma_make_data(task.weights, w->data), weight_bytes, weight_bytes, weight_bytes, 1) ||
+        !dma_queue_push(q, dma_make_data(task.input, a->data), input_bytes, input_bytes, input_bytes, 1)) {
+        dma_queue_flush(q);
+        return false;
+    }
+    dma_queue_flush(q);
+    if (!work_queue_run(octx->ctx->hvx_queue, hvx_mv_short_f32_worker, &task, MIN(octx->n_hvx, 4u))) {
+        return false;
+    }
+    if (!dma_queue_push(q, dma_make_data(octx->dst->data, task.output), output_bytes, output_bytes, output_bytes, 1)) {
+        return false;
+    }
+    dma_queue_flush(q);
+    return true;
+}
+
 int op_matmul(struct htp_ops_context * octx) {
     const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
 
@@ -934,6 +1029,10 @@ int op_matmul(struct htp_ops_context * octx) {
 
     if (kparams->n_hmx) {
         return hmx_mm_op_matmul(octx, kparams);
+    }
+
+    if (hvx_mv_can_use_short_f32(octx) && hvx_mv_short_f32(octx)) {
+        return HTP_STATUS_OK;
     }
 
     return hvx_mm_matmul(octx);
