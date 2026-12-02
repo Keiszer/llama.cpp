@@ -2160,6 +2160,38 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    if (arch == LLM_ARCH_INKLING2_LOOP && std::getenv("LLAMA_INKLING_HTP_STATIC_BIAS")) {
+        for (auto & layer : layers) {
+            auto * table = layer.attn_rel_bias;
+            if (!table || !table->buffer || table->type != GGML_TYPE_F32 || !ggml_is_contiguous(table)) {
+                continue;
+            }
+            auto buft = ggml_backend_buffer_get_type(table->buffer);
+            auto dev = ggml_backend_buft_get_device(buft);
+            if (!dev || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "HTP") != 0) {
+                continue;
+            }
+            ggml_context_ptr ctx{ggml_init({ggml_tensor_overhead(), nullptr, true})};
+            if (!ctx) {
+                continue;
+            }
+            auto * padded = ggml_new_tensor_2d(ctx.get(), table->type, table->ne[0], table->ne[1] + 1);
+            ggml_format_name(padded, "%.48s.padded", table->name);
+            ggml_backend_buffer_ptr buf{ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft)};
+            if (!buf) {
+                continue;
+            }
+            std::vector<float> values(ggml_nelements(padded), 0.0f);
+            ggml_backend_tensor_get(table, values.data(), 0, ggml_nbytes(table));
+            ggml_backend_tensor_set(padded, values.data(), 0, ggml_nbytes(padded));
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            std::vector<ggml_backend_buffer_ptr> buffers;
+            buffers.push_back(std::move(buf));
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+            layer.attn_rel_bias_padded = padded;
+        }
+    }
+
     load_tensors_hadamard();
 
     return true;
