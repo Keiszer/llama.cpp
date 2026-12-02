@@ -2,6 +2,7 @@
 #include "matmul-hmx-w8a8.h"
 #include "matmul-hmx-f16.h"
 #include "matmul-hvx.h"
+#include "hvx-mm-kernels-float.h"
 
 // --- Shared LUTs ---
 
@@ -945,6 +946,7 @@ struct hvx_mv_short_f32_task {
     float * output;
     uint32_t k;
     uint32_t rows;
+    uint32_t columns;
 };
 
 static void hvx_mv_short_f32_worker(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
@@ -958,6 +960,27 @@ static void hvx_mv_short_f32_worker(const htp_thread_t * th, unsigned int nth, u
     const float * a = task->input;
     float * dst = task->output;
 
+    if (task->columns > 1) {
+        // Retain flat matmul's paired-column and trailing-column reduction
+        // order. Independent workers own contiguous spans of the output.
+        const uint32_t stride = 128 / sizeof(float);
+        for (uint32_t row = start; row < end; row += 2) {
+            float * out0 = dst + row * task->columns;
+            float * out1 = out0 + task->columns;
+            const float * a0 = a + row * stride;
+            const float * a1 = a0 + stride;
+            uint32_t col = 0;
+            for (; col + 1 < task->columns; col += 2) {
+                flat_vec_dot_f32_f32_aa_2x2(task->k, out0 + col, out1 + col,
+                        w + col * stride, w + (col + 1) * stride, a0, a1, hvx_flat_store_2x1_f32);
+            }
+            if (col < task->columns) {
+                flat_vec_dot_f32_f32_aa_1x1(task->k, out0 + col, w + col * stride, a0, hvx_flat_store_1x1_f32);
+                flat_vec_dot_f32_f32_aa_1x1(task->k, out1 + col, w + col * stride, a1, hvx_flat_store_1x1_f32);
+            }
+        }
+        return;
+    }
     switch (task->k) {
         case 2: hvx_mv_short_f32_rows(w, a, dst, start, end, 2); break;
         case 3: hvx_mv_short_f32_rows(w, a, dst, start, end, 3); break;
@@ -974,10 +997,10 @@ static bool hvx_mv_can_use_short_f32(const struct htp_ops_context * octx) {
         w->type == HTP_TYPE_F32 && a->type == HTP_TYPE_F32 && dst->type == HTP_TYPE_F32 &&
         !(w->flags & HTP_TENSOR_TILED) && !(a->flags & HTP_TENSOR_TILED) &&
         !htp_tensor_is_extended(w) && !htp_tensor_is_extended(a) && !htp_tensor_is_extended(dst) &&
-        w->ne[0] >= 2 && w->ne[0] <= 5 && w->ne[1] == 1 && a->ne[0] == w->ne[0] &&
+        w->ne[0] >= 2 && w->ne[0] <= 5 && w->ne[1] >= 1 && w->ne[1] <= 4 && a->ne[0] == w->ne[0] &&
         a->ne[1] >= 256 && a->ne[1] <= 8192 && a->ne[1] % (128 / sizeof(float)) == 0 &&
         w->ne[2] == 1 && w->ne[3] == 1 && a->ne[2] == 1 && a->ne[3] == 1 &&
-        dst->ne[0] == 1 && dst->ne[1] == a->ne[1] && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        dst->ne[0] == w->ne[1] && dst->ne[1] == a->ne[1] && dst->ne[2] == 1 && dst->ne[3] == 1 &&
         dst->data % 128 == 0 &&
         htp_tensor_is_contiguous(w, sizeof(float)) && htp_tensor_is_contiguous(a, sizeof(float)) &&
         htp_tensor_is_contiguous(dst, sizeof(float));
@@ -986,10 +1009,13 @@ static bool hvx_mv_can_use_short_f32(const struct htp_ops_context * octx) {
 static bool hvx_mv_short_f32(struct htp_ops_context * octx) {
     const struct htp_tensor * w = octx->src[0];
     const struct htp_tensor * a = octx->src[1];
-    const uint32_t weight_bytes = w->ne[0] * sizeof(float);
-    const uint32_t output_bytes = a->ne[1] * sizeof(float);
-    const size_t input_bytes = (size_t) output_bytes * w->ne[0];
-    if (input_bytes + output_bytes + 128 > octx->ctx->vtcm_size) {
+    const uint32_t row_bytes = w->ne[0] * sizeof(float);
+    const bool multi = w->ne[1] > 1;
+    const uint32_t stride = multi ? 128 : row_bytes;
+    const size_t weights_space = multi ? (size_t) stride * w->ne[1] : 128;
+    const size_t input_bytes = (size_t) stride * a->ne[1];
+    const uint32_t output_bytes = a->ne[1] * w->ne[1] * sizeof(float);
+    if (weights_space + input_bytes + output_bytes > octx->ctx->vtcm_size) {
         return false;
     }
 
@@ -997,14 +1023,16 @@ static bool hvx_mv_short_f32(struct htp_ops_context * octx) {
     uint8_t * base = octx->ctx->vtcm_base;
     struct hvx_mv_short_f32_task task = {
         .weights = (const float *) base,
-        .input   = (const float *) (base + 128),
-        .output  = (float *) (base + 128 + input_bytes),
+        .input   = (const float *) (base + weights_space),
+        .output  = (float *) (base + weights_space + input_bytes),
         .k       = w->ne[0],
         .rows    = a->ne[1],
+        .columns = w->ne[1],
     };
     dma_queue * q = octx->ctx->main_th.dma_q;
-    if (!dma_queue_push(q, dma_make_data(task.weights, w->data), weight_bytes, weight_bytes, weight_bytes, 1) ||
-        !dma_queue_push(q, dma_make_data(task.input, a->data), input_bytes, input_bytes, input_bytes, 1)) {
+    const uint32_t transfer_bytes = multi ? row_bytes : input_bytes;
+    if (!dma_queue_push(q, dma_make_data(task.weights, w->data), stride, row_bytes, row_bytes, w->ne[1]) ||
+        !dma_queue_push(q, dma_make_data(task.input, a->data), multi ? stride : transfer_bytes, transfer_bytes, transfer_bytes, multi ? a->ne[1] : 1)) {
         dma_queue_flush(q);
         return false;
     }
