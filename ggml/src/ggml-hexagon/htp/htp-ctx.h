@@ -18,7 +18,7 @@
 #include <stdbool.h>
 #include <string.h>
 
-#define HTP_MAX_MMAPS 64
+#define HTP_MAX_MMAPS 128
 
 // Memory mapping
 struct htp_mmap {
