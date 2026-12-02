@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -96,6 +97,16 @@ llama_kv_cache::llama_kv_cache(
         if (kv_size != size_other) {
             LLAMA_LOG_WARN("%s: kv_size = %u overridden to %u to match the shared source cache\n", __func__, kv_size, size_other);
             kv_size = size_other;
+        }
+    }
+
+    // Small, aligned decode buckets reduce masked HTP attention work for Inkling.
+    if (offload && n_seq_max == 1 && model.arch == LLM_ARCH_INKLING2_LOOP &&
+            type_k == GGML_TYPE_F16 && type_v == GGML_TYPE_F16 &&
+            std::getenv("LLAMA_INKLING_HTP_SMALL_KV") != nullptr) {
+        auto * dev = model.dev_layer(0);
+        if (dev && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "HTP") == 0) {
+            kv_padding = 32;
         }
     }
 
@@ -1318,7 +1329,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad = 256;
+    const uint32_t n_pad = kv_padding;
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];

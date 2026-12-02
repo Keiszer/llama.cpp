@@ -293,6 +293,8 @@ private:
         ggml_tensor * v_rot = nullptr;
     };
 
+    uint32_t kv_padding = 256;
+
     bool v_trans = true;  // the value tensor is transposed
 
     const uint32_t n_seq_max = 1;
