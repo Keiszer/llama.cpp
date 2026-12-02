@@ -3174,6 +3174,19 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     ggml_tensor * cur;
 
+    if (cparams.flash_attn && bias && bias_idxs && model.arch == LLM_ARCH_INKLING2_LOOP &&
+            model.layers.front().attn_rel_bias_padded && std::getenv("LLAMA_INKLING_HTP_FLASH_BIAS")) {
+        // The HTP flash kernel accepts a per-head half mask. Resolve the distance
+        // indices before attention and keep the separate softmax-sink operand.
+        auto * table = ggml_cont(ctx0, ggml_permute(ctx0, bias, 1, 0, 2, 3));
+        auto * values = ggml_get_rows(ctx0, table, bias_idxs);
+        values = ggml_reshape_4d(ctx0, values, q->ne[2], bias_idxs->ne[0], q->ne[1], n_stream);
+        values = ggml_cont(ctx0, ggml_permute(ctx0, values, 2, 0, 1, 3));
+        auto * mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+        kq_mask = ggml_cast(ctx0, ggml_add(ctx0, values, mask), GGML_TYPE_F16);
+        bias = nullptr;
+        bias_idxs = nullptr;
+    }
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
     if (use_flash_attn) {
